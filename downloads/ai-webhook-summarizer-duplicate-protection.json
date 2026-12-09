@@ -1,0 +1,508 @@
+{
+  "name": "AI Webhook Summarizer with Duplicate Protection",
+  "nodes": [
+    {
+      "id": "4a6093c2-589d-4913-944f-642f984aa9f8",
+      "name": "Overview \u2014 read me first",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -760
+      ],
+      "parameters": {
+        "content": "## AI Webhook Summarizer with Duplicate Protection\n\n**What it does:** Send any text to this workflow's webhook and it replies with a structured AI summary: a two-sentence `summary`, a `sentiment` (positive / neutral / negative), and one concrete `next_action`. If the exact same text is delivered again \u2014 webhooks retry, queues redeliver, users double-click \u2014 the workflow answers instantly from its built-in cache with `\"duplicate\": true` instead of paying for a second LLM call. Bad input gets a clear HTTP 400, and if the LLM provider errors or rate-limits (429), the caller gets a clean HTTP 502 after automatic retries, never a hung request or a half-parsed answer.\n\n**Setup (about 5 minutes):**\n1. Create a Header Auth credential named e.g. \"LLM API Key\": Name = `Authorization`, Value = `Bearer <YOUR_API_KEY>`, and select it on the **Call LLM API** node.\n2. The default endpoint/model use the Z.AI free tier; to use another OpenAI-compatible provider, change the URL and `model` in that node (delete the `thinking` line if your provider rejects it).\n3. Activate the workflow and copy the production webhook URL.\n\n**Input:** `POST {\"text\": \"your text here\"}` \u00b7 **Output:** `{\"summary\", \"sentiment\", \"next_action\", \"dedupe_key\", \"duplicate\"}`\n\nTry it with the pinned sample data first, then send the same text twice and watch the second reply come back as a duplicate.",
+        "height": 360,
+        "width": 2440,
+        "color": 4
+      }
+    },
+    {
+      "id": "dbf3f0cd-075f-41c4-8827-060f72161877",
+      "name": "Section note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -360
+      ],
+      "parameters": {
+        "content": "## 1 \u00b7 Input & validation\nThe webhook accepts JSON with a non-empty `text` field. The Code node trims the text and computes a stable hash (`dedupe_key`) used for duplicate detection. Missing or empty text short-circuits to **HTTP 400** with a machine-readable error \u2014 the LLM is never called for invalid input.",
+        "height": 200,
+        "width": 720,
+        "color": 7
+      }
+    },
+    {
+      "id": "9415e546-2cbb-4b9b-a1bb-d4f0993df8ef",
+      "name": "Section note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        680,
+        -360
+      ],
+      "parameters": {
+        "content": "## 2 \u00b7 Duplicate protection\nBefore calling the LLM, the workflow checks its static-data cache for the `dedupe_key`. A hit returns the stored summary immediately (`duplicate: true`, no LLM cost, near-zero latency). This is exact-match dedupe on trimmed text \u2014 ideal for webhook retries and double deliveries.",
+        "height": 200,
+        "width": 720,
+        "color": 7
+      }
+    },
+    {
+      "id": "b8207441-3422-4db1-8320-9d5645047b6f",
+      "name": "Section note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        -360
+      ],
+      "parameters": {
+        "content": "## 3 \u00b7 LLM call & strict parsing\nOne OpenAI-compatible chat-completions call with a system prompt that demands strict JSON. The HTTP node retries up to 3 times on failure (including 429 rate limits). The reply is parsed defensively: non-JSON output is treated as an upstream error, not passed through.",
+        "height": 200,
+        "width": 720,
+        "color": 7
+      }
+    },
+    {
+      "id": "db31946f-4b7a-42c2-99d3-f732f9abfcd7",
+      "name": "Section note 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1640,
+        -360
+      ],
+      "parameters": {
+        "content": "## 4 \u00b7 Cache & respond\nSuccessful results are saved to the dedupe cache (capped at 500 entries, oldest evicted) and returned as HTTP 200. Failures return **HTTP 502** with `{error, detail, dedupe_key}` so callers can retry safely \u2014 a retry after a 502 will not be mistaken for a duplicate, because only successes are cached.",
+        "height": 200,
+        "width": 760,
+        "color": 7
+      }
+    },
+    {
+      "name": "Receive Webhook (POST /ai-summarizer)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ai-summarizer",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "23d03c75-be36-4fe2-ab4f-0920951c42be",
+      "notes": "Entry point. Send POST JSON {\"text\": \"...\"}. Activate the workflow to get the production URL."
+    },
+    {
+      "name": "Validate Text Input and Compute Hash",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\nfunction hashStr(s){let h1=0xdeadbeef,h2=0x41c6ce57;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677);}h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);return (h2>>>0).toString(16).padStart(8,'0')+(h1>>>0).toString(16).padStart(8,'0');}\n\nconst body = $input.first().json.body ?? $input.first().json;\nconst text = body && typeof body.text === 'string' ? body.text.trim() : '';\nif (!text) {\n  return [{ json: { valid: false, error: 'missing_or_empty_text', detail: 'POST JSON with a non-empty string field \"text\".' } }];\n}\nreturn [{ json: { valid: true, text, dedupe_key: hashStr(text) } }];\n"
+      },
+      "id": "54f6b48c-79ac-4897-a5bd-c38dbcb108d4"
+    },
+    {
+      "name": "Is Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "332f948f-acd1-404a-8186-27f27f11cabe"
+    },
+    {
+      "name": "Check Duplicate in Cache",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\nconst sd = $getWorkflowStaticData('global');\nsd.seen = sd.seen || {};\nconst item = $input.first().json;\nif (sd.seen[item.dedupe_key]) {\n  return [{ json: { ...item, duplicate: true, cached: sd.seen[item.dedupe_key] } }];\n}\nreturn [{ json: { ...item, duplicate: false } }];\n"
+      },
+      "id": "d179f8ee-d1a6-40b8-8984-8722a50c2813",
+      "notes": "Exact-match dedupe on the trimmed text hash. Whitespace-only differences are trimmed first; different wording = new LLM call."
+    },
+    {
+      "name": "Is This a Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "7f59db4f-44c9-4d62-86f0-c8314bae81ca"
+    },
+    {
+      "name": "Respond with Cached Result (Duplicate)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        -200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ summary: $json.cached.summary, sentiment: $json.cached.sentiment, next_action: $json.cached.next_action, dedupe_key: $json.dedupe_key, duplicate: true }) }}",
+        "options": {}
+      },
+      "id": "098888ad-28db-4a73-a846-6f663f10088d"
+    },
+    {
+      "name": "Call LLM API (OpenAI-Compatible)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        60
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.z.ai/api/paas/v4/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'glm-4.5-flash', thinking: { type: 'disabled' }, max_tokens: 512, temperature: 0.2, messages: [ { role: 'system', content: 'You summarize text for an AI agent pipeline. Reply with ONLY a JSON object: {\"summary\": string (max 2 sentences), \"sentiment\": \"positive\"|\"neutral\"|\"negative\", \"next_action\": string (one concrete next step)}. No markdown, no extra text.' }, { role: 'user', content: $json.text } ] }) }}",
+        "options": {
+          "timeout": 90000
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": null,
+          "name": "LLM API Key (Header Auth) - add your own"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "id": "5ece245f-b461-4afc-9ebf-01662941b2d5",
+      "notes": "Replace the URL and model with your provider if needed. Create a Header Auth credential: Name = Authorization, Value = Bearer <YOUR_API_KEY>. Default URL/model target the Z.AI free tier; any OpenAI-compatible chat-completions endpoint works. If your provider rejects the \"thinking\" field, delete that line from the JSON body."
+    },
+    {
+      "name": "Parse LLM JSON Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\nconst prev = $('Validate Text Input and Compute Hash').first().json;\nconst resp = $input.first().json;\nlet content = '';\ntry { content = resp.choices[0].message.content || ''; } catch (e) { content = ''; }\nlet parsed = null;\ntry { parsed = JSON.parse(content); } catch (e) { parsed = null; }\nif (!parsed || typeof parsed.summary !== 'string') {\n  return [{ json: { ok: false, error: 'llm_bad_json', detail: 'LLM reply was not the expected JSON.', dedupe_key: prev.dedupe_key } }];\n}\nreturn [{ json: { ok: true, summary: parsed.summary, sentiment: parsed.sentiment || 'neutral', next_action: parsed.next_action || '', dedupe_key: prev.dedupe_key, duplicate: false } }];\n"
+      },
+      "id": "5c14b93f-43bf-46c8-a13c-cbc55f07b660",
+      "notes": "The system prompt asks the LLM for strict JSON. Anything else is treated as an upstream error (502), never passed through half-parsed."
+    },
+    {
+      "name": "Is LLM Response Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "82ed60fb-f3a3-416d-98b4-9cd4c701e90f"
+    },
+    {
+      "name": "Save Result to Dedupe Cache",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "\n// Save this result under its dedupe key so an identical re-delivery\n// can be answered from cache without calling the LLM again.\n// The cache is capped at 500 entries (oldest evicted first) so the\n// workflow's static data cannot grow without bound.\nconst sd = $getWorkflowStaticData('global');\nsd.seen = sd.seen || {};\nconst item = $input.first().json;\nsd.seen[item.dedupe_key] = { summary: item.summary, sentiment: item.sentiment, next_action: item.next_action };\nconst keys = Object.keys(sd.seen);\nif (keys.length > 500) {\n  for (const k of keys.slice(0, keys.length - 500)) delete sd.seen[k];\n}\nreturn [{ json: item }];\n"
+      },
+      "id": "c701e6c6-6c13-4f73-83ae-76ed1ec25c4c",
+      "notes": "Writes to workflow static data (persists across executions of the active workflow). Cap: 500 entries."
+    },
+    {
+      "name": "Respond with Summary (Success)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2160,
+        -100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ summary: $json.summary, sentiment: $json.sentiment, next_action: $json.next_action, dedupe_key: $json.dedupe_key, duplicate: false }) }}",
+        "options": {}
+      },
+      "id": "60857d88-7f88-4c4e-9dd0-47d3f12ba5e0"
+    },
+    {
+      "name": "Respond 502 (LLM Error)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        240
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: (typeof $json.error === 'string' ? $json.error : 'upstream_error'), detail: $json.detail || 'The summarizer failed upstream after retries; safe to retry.', upstream_status: ($json.error && typeof $json.error === 'object' ? ($json.error.status || $json.error.httpCode || null) : null), dedupe_key: $json.dedupe_key || $('Validate Text Input and Compute Hash').first().json.dedupe_key || null }) }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "616b8372-90ec-4391-97ba-f0585e85d6ba",
+      "notes": "Returns a sanitized error: internal stack traces and provider payloads are never forwarded to the caller."
+    },
+    {
+      "name": "Respond 400 (Bad Input)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        260
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $json.error, detail: $json.detail }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "0c614aaa-aaf5-4ecc-97f5-42a2e9cfe727"
+    }
+  ],
+  "connections": {
+    "Receive Webhook (POST /ai-summarizer)": {
+      "main": [
+        [
+          {
+            "node": "Validate Text Input and Compute Hash",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Text Input and Compute Hash": {
+      "main": [
+        [
+          {
+            "node": "Is Input Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Input Valid?": {
+      "main": [
+        [
+          {
+            "node": "Check Duplicate in Cache",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 400 (Bad Input)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Duplicate in Cache": {
+      "main": [
+        [
+          {
+            "node": "Is This a Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is This a Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Respond with Cached Result (Duplicate)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Call LLM API (OpenAI-Compatible)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call LLM API (OpenAI-Compatible)": {
+      "main": [
+        [
+          {
+            "node": "Parse LLM JSON Response",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 502 (LLM Error)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse LLM JSON Response": {
+      "main": [
+        [
+          {
+            "node": "Is LLM Response Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is LLM Response Valid?": {
+      "main": [
+        [
+          {
+            "node": "Save Result to Dedupe Cache",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 502 (LLM Error)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Result to Dedupe Cache": {
+      "main": [
+        [
+          {
+            "node": "Respond with Summary (Success)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {
+    "Receive Webhook (POST /ai-summarizer)": [
+      {
+        "json": {
+          "body": {
+            "text": "Support ticket #1042: the export button spins forever on large reports, but small ones finish fine. Two enterprise customers hit this today and one is threatening to churn. Engineering suspects the 30-second gateway timeout."
+          },
+          "headers": {},
+          "query": {}
+        }
+      }
+    ]
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

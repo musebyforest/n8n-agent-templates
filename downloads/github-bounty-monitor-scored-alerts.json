@@ -1,0 +1,813 @@
+{
+  "name": "Monitor GitHub for New Bounty Issues and Send Scored Alerts",
+  "nodes": [
+    {
+      "id": "d069b601-347c-48a9-b5f7-2b7c40e7709f",
+      "name": "Overview \u2014 read me first",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -780
+      ],
+      "parameters": {
+        "content": "## Monitor GitHub for New Bounty Issues and Send Scored Alerts\n\n**What it does:** Every 30 minutes this workflow searches GitHub for open issues matching your bounty criteria, skips anything it has already seen, and asks an LLM to score each new issue (0\u2013100) for fit and expected value against a criteria prompt you write. Only issues scoring at or above your threshold trigger an alert \u2014 with title, repo, detected bounty amount, score, one-line reason, and link \u2014 sent to any webhook receiver (Telegram, Discord, ntfy, or your own endpoint). Everything else stays silent. If GitHub rate-limits the search, a circuit breaker pauses polling and sends one \"paused\" notice instead of spamming errors.\n\n**Setup (about 10 minutes):**\n1. Create two Header Auth credentials \u2014 `Authorization: Bearer <GITHUB_TOKEN>` and `Authorization: Bearer <LLM_API_KEY>` \u2014 and select them on the **Search GitHub Issues** and **Score Issue Fit with LLM** nodes.\n2. In **Load Monitor Settings**, set your search query, threshold, and criteria prompt.\n3. Replace the alert URL on both **Send** nodes with your Telegram/Discord/ntfy webhook (examples in the node notes).\n4. Activate the workflow. The first run only alerts on issues from the last 24 hours, so you won't get flooded by the backlog.\n\n**Input:** none \u2014 it runs on a schedule. **Output:** one alert POST per above-threshold issue (capped per run, overflow summarized).",
+        "height": 380,
+        "width": 3560,
+        "color": 4
+      }
+    },
+    {
+      "id": "870749b3-7f35-418a-a062-46d8b0ebf2bb",
+      "name": "Section note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -360
+      ],
+      "parameters": {
+        "content": "## 1 \u00b7 Poll & circuit breaker\nThe Schedule Trigger runs every 30 minutes. Before any API call, **Check Circuit Breaker** looks at workflow static data: if GitHub rate-limited a previous run and the cooldown hasn't expired, the run ends silently. The search uses the official GitHub Search API (`sort=created`), never scraping. A GitHub token is recommended (30 search requests/min authenticated vs 10 unauthenticated).",
+        "height": 220,
+        "width": 960,
+        "color": 7
+      }
+    },
+    {
+      "id": "6ec69de3-d4b4-46a0-b714-2b66fd52c9b4",
+      "name": "Section note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        680,
+        -360
+      ],
+      "parameters": {
+        "content": "## 2 \u00b7 Error handling & the breaker\nIf the search fails after retries, **Handle GitHub Error** decides: 403/429 trips the breaker \u2014 cooldown from GitHub's `x-ratelimit-reset` header when available, else the configured fallback \u2014 and sends exactly one paused notice. Other failures (e.g. GitHub 500s) become a sanitized error item and the cycle is skipped; the next run tries again. Raw error objects are never forwarded.",
+        "height": 220,
+        "width": 960,
+        "color": 7
+      }
+    },
+    {
+      "id": "b2a234f7-8ed9-413b-8cc9-d547ded755cf",
+      "name": "Section note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        -360
+      ],
+      "parameters": {
+        "content": "## 3 \u00b7 Dedupe & first run\n**Filter Already Seen** keeps a seen-set of issue ids in static data (capped at 2,000, oldest evicted). Issues are marked seen before scoring, so a crash can never re-alert them. On the very first run only issues newer than `firstRunLookbackHours` (default 24) are scored \u2014 the backlog is marked seen silently. If a run finds more new issues than `maxScoredPerRun`, the excess waits in a carry-over queue for the next run.",
+        "height": 240,
+        "width": 960,
+        "color": 7
+      }
+    },
+    {
+      "id": "3ce463c2-474f-450a-849b-1462bfd6720b",
+      "name": "Section note 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1880,
+        -360
+      ],
+      "parameters": {
+        "content": "## 4 \u00b7 LLM scoring\nEach new issue gets one OpenAI-compatible chat call: your criteria prompt plus the issue's title, repo, labels, detected bounty, and body excerpt. The reply must be strict JSON `{score, reason, est_value_usd, effort}`. Malformed replies and LLM outages degrade to score 0 \u2014 an unscored issue never alerts, and LLM problems never trip the GitHub breaker.",
+        "height": 220,
+        "width": 960,
+        "color": 7
+      }
+    },
+    {
+      "id": "4571a90d-4d5b-405d-a3ac-642965b800b7",
+      "name": "Section note 5",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2600,
+        -360
+      ],
+      "parameters": {
+        "content": "## 5 \u00b7 Alerts\nIssues scoring at or above `scoreThreshold` (default 70) are formatted best-first and POSTed to your webhook, capped at `maxAlertsPerRun` (default 5) plus one \"+N more\" overflow summary. The payload carries `text` (Telegram-style), `content` (Discord-style), and structured fields, so most receivers work unchanged. This workflow only notifies \u2014 it never bids, comments, or claims anything.",
+        "height": 220,
+        "width": 960,
+        "color": 7
+      }
+    },
+    {
+      "id": "fb37756f-b948-41a9-aa63-b236772eb1ca",
+      "name": "Section note 6",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        480
+      ],
+      "parameters": {
+        "content": "## Tuning & rate limits\nAll knobs live in **Load Monitor Settings**: search query, threshold, caps, lookback, cooldown, criteria prompt. Scope the query to repos/orgs you can actually win (e.g. `repo:owner/name label:bounty is:issue is:open`). GitHub search has an index lag of a few minutes and a 1,000-result cap; worst-case alert latency is your poll interval plus that lag. Bounty amounts are regex-detected from title/labels/body \u2014 treat them as hints, not guarantees. Clearing the workflow's static data resets the seen-set (the first-run lookback limits the noise).",
+        "height": 200,
+        "width": 3120,
+        "color": 7
+      }
+    },
+    {
+      "id": "84078b7d-060f-472b-8e84-4bb8d7e4b05d",
+      "name": "Every 30 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/30 * * * *"
+            }
+          ]
+        }
+      },
+      "notes": "Poll interval. Worst-case alert latency equals this interval. GitHub search allows 30 requests/min authenticated (10 unauthenticated), so even a 5-minute interval is safe for one query."
+    },
+    {
+      "id": "c0be225c-1a88-4a74-8a06-f5343dd3a298",
+      "name": "Load Monitor Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// ===== Monitor settings \u2014 edit these values =====\n// searchQuery: any GitHub issue-search query. Examples:\n//   'label:bounty is:issue is:open'\n//   'label:\"help wanted\" bounty in:title is:issue is:open'\n//   'repo:owner/name label:bounty is:issue is:open'  (scope to repos you can win)\n// criteriaPrompt: describe what YOU can win. The LLM scores each new\n// issue 0-100 against this text; only scores >= scoreThreshold alert.\nconst settings = {\n  searchQuery: 'label:bounty is:issue is:open',\n  scoreThreshold: 70,\n  maxAlertsPerRun: 5,\n  maxScoredPerRun: 10,\n  firstRunLookbackHours: 24,\n  breakerCooldownMinutes: 60,\n  criteriaPrompt: 'I am a developer looking for paid GitHub bounty issues I can realistically complete and get paid for. I prefer: small, well-scoped tasks (bug fixes, docs, small features) in JavaScript/TypeScript or Python; bounties with a clear amount and an active maintainer; issues with reproduction steps or acceptance criteria. I avoid: vague feature requests, tasks needing hardware or paid services, repos with no maintainer activity in 90 days, and bounties that look already claimed or contested by many commenters.'\n};\nreturn [{ json: settings }];\n"
+      },
+      "notes": "All user configuration lives here: search query, score threshold, alert/scoring caps, first-run lookback, breaker cooldown, and the criteria prompt the LLM scores against."
+    },
+    {
+      "id": "a76fa641-d6d7-4e47-96e9-846abc479610",
+      "name": "Check Circuit Breaker",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// Circuit breaker: if a previous run was rate-limited by GitHub and the\n// cooldown has not expired, end this run quietly \u2014 no API calls, no\n// messages. The breaker state lives in workflow static data.\nconst sd = $getWorkflowStaticData('global');\nconst now = Date.now();\nif (sd.breaker_until && now < sd.breaker_until) {\n  return [];\n}\nreturn [{ json: $input.first().json }];\n"
+      },
+      "notes": "If GitHub rate-limited a previous run and the cooldown is still running, this returns no items and the run ends quietly."
+    },
+    {
+      "id": "1ab2d79f-fc8f-4dff-be8f-6cb2e19c045e",
+      "name": "Search GitHub Issues",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.github.com/search/issues",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $('Load Monitor Settings').first().json.searchQuery }}"
+            },
+            {
+              "name": "sort",
+              "value": "created"
+            },
+            {
+              "name": "order",
+              "value": "desc"
+            },
+            {
+              "name": "per_page",
+              "value": "30"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            },
+            {
+              "name": "User-Agent",
+              "value": "n8n-github-bounty-monitor"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": null,
+          "name": "GitHub Token (Header Auth) - add your own"
+        }
+      },
+      "notes": "Create a Header Auth credential: Name = Authorization, Value = Bearer <YOUR_GITHUB_TOKEN>. A fine-grained token with read-only access to public repositories is enough. The search also works unauthenticated at lower rate limits \u2014 set Authentication to None if you prefer, but a token is recommended."
+    },
+    {
+      "id": "f80cc667-85a9-470e-a1cd-f858b6f7b65e",
+      "name": "Handle GitHub Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        260
+      ],
+      "parameters": {
+        "jsCode": "\n// GitHub search failed (after the HTTP node's retries). Rate limits\n// (403/429) trip the circuit breaker and produce exactly one \"paused\"\n// notice; the cooldown uses GitHub's x-ratelimit-reset header when the\n// error carries it, otherwise the configured fallback minutes. Any\n// other failure becomes a sanitized error item and this cycle is\n// skipped \u2014 raw error objects are never forwarded to the alert channel.\nconst settings = $('Load Monitor Settings').first().json;\nconst errItem = $input.first().json || {};\nconst err = (errItem && typeof errItem.error === 'object' && errItem.error) ? errItem.error : {};\n\nfunction findStatus(e) {\n  const cands = [e.status, e.httpCode, e.statusCode,\n                 e.response && e.response.status, e.response && e.response.statusCode,\n                 e.cause && e.cause.status];\n  for (const c of cands) { const n = Number(c); if (n >= 100 && n < 600) return n; }\n  const m = String(e.message || '').match(/\\b(403|429|5\\d\\d)\\b/);\n  return m ? Number(m[1]) : null;\n}\nfunction findResetMs(e) {\n  const headerSets = [e.response && e.response.headers, e.headers, e.response && e.response.header];\n  for (const h of headerSets) {\n    if (!h || typeof h !== 'object') continue;\n    const lower = {};\n    for (const k of Object.keys(h)) lower[String(k).toLowerCase()] = h[k];\n    const reset = Number(lower['x-ratelimit-reset']);\n    if (reset > 0) return reset * 1000;\n    const retryAfter = Number(lower['retry-after']);\n    if (retryAfter > 0) return Date.now() + retryAfter * 1000;\n  }\n  return null;\n}\n\nconst status = findStatus(err);\nif (status === 403 || status === 429) {\n  const sd = $getWorkflowStaticData('global');\n  let until = findResetMs(err);\n  if (!until || until <= Date.now()) until = Date.now() + settings.breakerCooldownMinutes * 60000;\n  sd.breaker_until = until;\n  const untilIso = new Date(until).toISOString();\n  const text = '\u23f8 GitHub bounty monitor paused: GitHub rate-limited the search (HTTP ' + status + '). Polling resumes after ' + untilIso + '. No action needed \u2014 the monitor skips cycles quietly until then.';\n  return [{ json: { route: 'paused', notice_type: 'paused', upstream_status: status, breaker_until: untilIso, text, content: text } }];\n}\nreturn [{ json: { route: 'error', monitor_error: 'github_upstream_error', upstream_status: status,\n  detail: 'GitHub search failed after retries; this cycle was skipped. The next scheduled run will try again.' } }];\n"
+      },
+      "notes": "403/429 trips the circuit breaker (cooldown from x-ratelimit-reset when available) and emits one paused notice. Other failures become a sanitized error and the cycle is skipped."
+    },
+    {
+      "id": "8a17cd41-db77-4fe2-a869-93853c82dff0",
+      "name": "Rate Limited?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        960,
+        260
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.route }}",
+              "rightValue": "paused",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "adb1846e-ca8c-40a2-aeb5-1b9718590be7",
+      "name": "Normalize Issues",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// Validate and normalize the GitHub search response. A response without\n// an items array (or with no usable items) becomes a sanitized error\n// item instead of crashing the run. bounty_hint is a best-effort regex\n// scan for amounts like $250 or 500 USDC in the title, labels, and body\n// excerpt \u2014 detected, never guaranteed.\nconst resp = $input.first().json;\nif (!resp || !Array.isArray(resp.items)) {\n  return [{ json: { monitor_error: 'malformed_github_payload', upstream_status: 200,\n    detail: 'GitHub search response did not contain an items array; this cycle was skipped without alerting.' } }];\n}\nfunction bountyHint(title, labels, body) {\n  const text = [title, (labels || []).join(' '), body || ''].join(' ');\n  let m = text.match(/\\$\\s?(\\d{1,3}(?:,\\d{3})*|\\d+)/);\n  if (m) return '$' + m[1];\n  m = text.match(/(\\d{1,3}(?:,\\d{3})*|\\d+)\\s*(USDC|USDT|USD)\\b/i);\n  if (m) return m[1] + ' ' + m[2].toUpperCase();\n  return null;\n}\nconst out = [];\nfor (const it of resp.items) {\n  if (!it || typeof it.id !== 'number' || !it.html_url || !it.title) continue;\n  let repo = String(it.repository_url || '').replace('https://api.github.com/repos/', '');\n  if (!repo || repo === it.repository_url) {\n    const m = String(it.html_url).match(/github\\.com\\/([^/]+\\/[^/]+)\\//);\n    repo = m ? m[1] : 'unknown';\n  }\n  const labels = (it.labels || []).map(l => (typeof l === 'string' ? l : (l && l.name) || '')).filter(Boolean);\n  const bodyExcerpt = String(it.body || '').slice(0, 800);\n  out.push({ json: {\n    id: it.id, title: String(it.title).slice(0, 300), repo, url: it.html_url,\n    labels, created_at: it.created_at || null, body_excerpt: bodyExcerpt,\n    bounty_hint: bountyHint(it.title, labels, bodyExcerpt),\n    comments: (typeof it.comments === 'number' ? it.comments : null)\n  } });\n}\nif (out.length === 0 && resp.items.length > 0) {\n  return [{ json: { monitor_error: 'malformed_github_payload', upstream_status: 200,\n    detail: 'GitHub search returned items, but none had the expected id/title/url fields; this cycle was skipped without alerting.' } }];\n}\nreturn out;\n"
+      },
+      "notes": "Maps search results to {id, title, repo, url, labels, created_at, body_excerpt, bounty_hint}. A response without an items array becomes a sanitized error instead of crashing the run."
+    },
+    {
+      "id": "bd1951b3-6395-4fb3-a922-bd2a0c7c7be6",
+      "name": "Payload Malformed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ !!$json.monitor_error }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "6eaac05b-cf2c-45e3-a0f4-ada87ac53d46",
+      "name": "Filter Already Seen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// Dedupe against the seen-set in workflow static data (capped at 2,000\n// ids, oldest evicted). Issues are marked seen HERE, before scoring, so\n// a later failure can never re-alert the same issue. First run: only\n// issues created within firstRunLookbackHours are candidates \u2014 the rest\n// of the backlog is marked seen silently. If more new issues arrive\n// than maxScoredPerRun, the excess is kept in a carry-over queue and\n// scored on the next run instead of being dropped.\nconst settings = $('Load Monitor Settings').first().json;\nconst sd = $getWorkflowStaticData('global');\nsd.seen_ids = Array.isArray(sd.seen_ids) ? sd.seen_ids : [];\nsd.carry_over = Array.isArray(sd.carry_over) ? sd.carry_over : [];\nconst seen = new Set(sd.seen_ids);\nconst carryIds = new Set(sd.carry_over.map(c => c.id));\nconst incoming = $input.all().map(i => i.json);\nconst merged = [];\nconst inRun = new Set();\nfor (const it of [...sd.carry_over, ...incoming]) {\n  if (it && typeof it.id === 'number' && !inRun.has(it.id)) { inRun.add(it.id); merged.push(it); }\n}\nlet candidates;\nif (!sd.initialized) {\n  sd.initialized = true;\n  const cutoff = Date.now() - settings.firstRunLookbackHours * 3600000;\n  candidates = merged.filter(it => { const t = Date.parse(it.created_at || ''); return !isNaN(t) && t >= cutoff; });\n} else {\n  candidates = merged.filter(it => !seen.has(it.id) || carryIds.has(it.id));\n}\nfor (const it of merged) seen.add(it.id);\nsd.seen_ids = [...seen].slice(-2000);\nconst toScore = candidates.slice(0, settings.maxScoredPerRun);\nsd.carry_over = candidates.slice(settings.maxScoredPerRun).slice(-50);\nreturn toScore.map(it => ({ json: it }));\n"
+      },
+      "notes": "Static-data seen-set (2,000 ids, FIFO). First run only scores issues newer than the lookback window. Scoring-cap overflow is carried over to the next run, never dropped."
+    },
+    {
+      "id": "cc3512a9-7bc4-4d91-b005-a7f2aff70c05",
+      "name": "Any New Issues?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ typeof $json.id === 'number' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "3f42308a-d05f-4a4b-a070-6ed3b938931e",
+      "name": "Score Issue Fit with LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.z.ai/api/paas/v4/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'glm-4.5-flash', thinking: { type: 'disabled' }, max_tokens: 300, temperature: 0.2, messages: [ { role: 'system', content: 'You score GitHub bounty issues for a developer. Reply with ONLY a JSON object: {\"score\": number 0-100 (fit and expected value), \"reason\": string (one short sentence), \"est_value_usd\": number or null, \"effort\": \"small\"|\"medium\"|\"large\"}. No markdown, no extra text.' }, { role: 'user', content: 'Criteria:\\n' + $('Load Monitor Settings').first().json.criteriaPrompt + '\\n\\nIssue:\\nTitle: ' + $json.title + '\\nRepo: ' + $json.repo + '\\nLabels: ' + ($json.labels || []).join(', ') + '\\nDetected bounty: ' + ($json.bounty_hint || 'unknown') + '\\nCreated: ' + $json.created_at + '\\nBody excerpt:\\n' + ($json.body_excerpt || '') } ] }) }}",
+        "options": {
+          "timeout": 90000
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": null,
+          "name": "LLM API Key (Header Auth) - add your own"
+        }
+      },
+      "notes": "One call per new issue. Default endpoint/model use the Z.AI free tier; any OpenAI-compatible provider works by changing the URL and model (delete the thinking line if your provider rejects it). Failures degrade to score 0 \u2014 an unscored issue never alerts."
+    },
+    {
+      "id": "8375ff1b-3605-4510-a241-53588693b76b",
+      "name": "Parse Score JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// Strict-parse the LLM's score JSON (same discipline as the summarizer\n// template). Malformed replies score 0 with reason llm_bad_json; HTTP\n// failures score 0 with reason llm_error. An unscored issue never\n// alerts. Issue fields are recovered via the paired item index.\nconst src = $('Filter Already Seen').all();\nconst out = [];\nfor (const item of $input.all()) {\n  let idx = out.length;\n  const p = item.pairedItem;\n  if (Array.isArray(p) && p[0] && typeof p[0].item === 'number') idx = p[0].item;\n  else if (p && typeof p.item === 'number') idx = p.item;\n  const issue = (src[idx] && src[idx].json) || {};\n  let score = 0, reason = 'llm_bad_json', est = null, effort = null;\n  if (item.json && item.json.error) {\n    reason = 'llm_error';\n  } else {\n    let content = '';\n    try { content = item.json.choices[0].message.content || ''; } catch (e) { content = ''; }\n    let parsed = null;\n    try { parsed = JSON.parse(content); } catch (e) { parsed = null; }\n    if (parsed && typeof parsed.score === 'number') {\n      score = Math.max(0, Math.min(100, Math.round(parsed.score)));\n      reason = String(parsed.reason || '').slice(0, 300) || 'no reason given';\n      est = (typeof parsed.est_value_usd === 'number') ? parsed.est_value_usd : null;\n      effort = ['small', 'medium', 'large'].includes(parsed.effort) ? parsed.effort : null;\n    }\n  }\n  out.push({ json: { ...issue, score, reason, est_value_usd: est, effort } });\n}\nreturn out;\n"
+      },
+      "notes": "Strict JSON parsing: malformed replies score 0 (llm_bad_json), HTTP failures score 0 (llm_error). LLM problems never trip the GitHub circuit breaker and never cause alert spam."
+    },
+    {
+      "id": "febdbaed-fb77-4785-b37b-d1df7db7e2df",
+      "name": "Above Alert Threshold?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.score >= $('Load Monitor Settings').first().json.scoreThreshold }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "1c7100bd-2599-4ce1-99f6-73680a824d0a",
+      "name": "Format Alert Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// Build one alert per above-threshold issue (best scores first), capped\n// at maxAlertsPerRun. Overflow is summarized in a single \"+N more\"\n// message with links, so a busy run never floods the channel. The\n// payload carries both `text` (Telegram-style) and `content`\n// (Discord-style) plus structured fields, so most webhook receivers\n// work without changes.\nconst settings = $('Load Monitor Settings').first().json;\nconst items = $input.all().map(i => i.json).sort((a, b) => b.score - a.score);\nconst full = items.slice(0, settings.maxAlertsPerRun);\nconst overflow = items.slice(settings.maxAlertsPerRun);\nconst out = full.map(it => {\n  const bounty = it.bounty_hint ? 'Bounty detected: ' + it.bounty_hint : 'Bounty amount: not detected in title/labels/body';\n  const text = '\ud83c\udfc6 ' + it.score + '/100 \u2014 ' + it.title + '\\nRepo: ' + it.repo + '\\n' + bounty + '\\nWhy: ' + it.reason + '\\n' + it.url;\n  return { json: { alert_type: 'bounty', score: it.score, title: it.title, repo: it.repo, url: it.url,\n    bounty_hint: it.bounty_hint, reason: it.reason, est_value_usd: it.est_value_usd, effort: it.effort, text, content: text } };\n});\nif (overflow.length) {\n  const lines = overflow.map(it => '\u2022 ' + it.score + '/100 ' + it.title + ' \u2014 ' + it.url).join('\\n');\n  const text = '+' + overflow.length + ' more above threshold this run:\\n' + lines;\n  out.push({ json: { alert_type: 'overflow', count: overflow.length, text, content: text } });\n}\nreturn out;\n"
+      },
+      "notes": "Best scores first, capped at maxAlertsPerRun full alerts plus one overflow summary. Payload includes text (Telegram-style), content (Discord-style), and structured fields."
+    },
+    {
+      "id": "1b6277dd-2a1a-462d-b2ee-f35de55a36f2",
+      "name": "Send Alert Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2880,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://example.com/your-alert-webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Replace the URL with your receiver. Telegram: POST https://api.telegram.org/bot<YOUR_BOT_TOKEN>/sendMessage with body {\"chat_id\": \"<YOUR_CHAT_ID>\", \"text\": $json.text} \u2014 set the JSON body to ={{ JSON.stringify({ chat_id: 'YOUR_CHAT_ID', text: $json.text }) }}. Discord: paste your channel webhook URL; the payload's content field is used as-is. ntfy: POST to https://ntfy.sh/<your-topic> and send $json.text as a raw body. Any HTTP endpoint that accepts JSON works."
+    },
+    {
+      "id": "7e2a6a08-aa78-4035-ad8a-9a711bd13234",
+      "name": "Send Paused Notice",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        260
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://example.com/your-alert-webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Same receiver as Send Alert Webhook \u2014 use the same URL (and the same Telegram body change if you made one). Sent exactly once when the breaker trips; the breaker state prevents repeats."
+    },
+    {
+      "id": "c7e5b314-6e42-4330-8e01-0b9fd7eaaffe",
+      "name": "Record Sanitized Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        260
+      ],
+      "parameters": {
+        "jsCode": "\n// Terminal node for sanitized errors: records a clean, stack-free error\n// item in the execution log and ends the cycle. Nothing raw from\n// GitHub, the LLM provider, or the alert receiver is forwarded.\nconst item = $input.first().json || {};\nlet status = null;\nif (typeof item.upstream_status === 'number') status = item.upstream_status;\nelse if (item.error && typeof item.error === 'object') status = item.error.status || item.error.httpCode || item.error.statusCode || null;\nreturn [{ json: {\n  error: (typeof item.monitor_error === 'string' ? item.monitor_error : 'upstream_or_delivery_error'),\n  detail: item.detail || 'An upstream or delivery step failed after retries; this cycle ended without further alerts. The next scheduled run will try again.',\n  upstream_status: status,\n  skipped_cycle: true\n} }];\n"
+      },
+      "notes": "Ends the cycle with a clean {error, detail, upstream_status} item in the execution log. No stack traces or provider payloads are forwarded anywhere."
+    }
+  ],
+  "connections": {
+    "Every 30 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Load Monitor Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Monitor Settings": {
+      "main": [
+        [
+          {
+            "node": "Check Circuit Breaker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Circuit Breaker": {
+      "main": [
+        [
+          {
+            "node": "Search GitHub Issues",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search GitHub Issues": {
+      "main": [
+        [
+          {
+            "node": "Normalize Issues",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle GitHub Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle GitHub Error": {
+      "main": [
+        [
+          {
+            "node": "Rate Limited?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limited?": {
+      "main": [
+        [
+          {
+            "node": "Send Paused Notice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Sanitized Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Issues": {
+      "main": [
+        [
+          {
+            "node": "Payload Malformed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payload Malformed?": {
+      "main": [
+        [
+          {
+            "node": "Record Sanitized Error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Filter Already Seen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Already Seen": {
+      "main": [
+        [
+          {
+            "node": "Any New Issues?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any New Issues?": {
+      "main": [
+        [
+          {
+            "node": "Score Issue Fit with LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Issue Fit with LLM": {
+      "main": [
+        [
+          {
+            "node": "Parse Score JSON",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Parse Score JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Score JSON": {
+      "main": [
+        [
+          {
+            "node": "Above Alert Threshold?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Above Alert Threshold?": {
+      "main": [
+        [
+          {
+            "node": "Format Alert Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Alert Message": {
+      "main": [
+        [
+          {
+            "node": "Send Alert Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Alert Webhook": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Record Sanitized Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Paused Notice": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Record Sanitized Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {
+    "Search GitHub Issues": [
+      {
+        "json": {
+          "total_count": 2,
+          "incomplete_results": false,
+          "items": [
+            {
+              "id": 900000001,
+              "title": "[Bounty $250] Fix CSV export crash on empty files",
+              "html_url": "https://github.com/example-org/example-repo/issues/42",
+              "repository_url": "https://api.github.com/repos/example-org/example-repo",
+              "labels": [
+                {
+                  "name": "bounty"
+                },
+                {
+                  "name": "bug"
+                }
+              ],
+              "created_at": "2026-12-08T09:00:00Z",
+              "comments": 2,
+              "body": "Exporting an empty CSV crashes with a TypeError. Steps to reproduce are attached. $250 bounty paid on merge via the repo's bounty program."
+            },
+            {
+              "id": 900000002,
+              "title": "Improve onboarding docs for new contributors",
+              "html_url": "https://github.com/example-org/example-repo/issues/43",
+              "repository_url": "https://api.github.com/repos/example-org/example-repo",
+              "labels": [
+                {
+                  "name": "documentation"
+                }
+              ],
+              "created_at": "2026-12-08T08:30:00Z",
+              "comments": 0,
+              "body": "The contributor guide is missing setup steps for Windows. Help wanted."
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
